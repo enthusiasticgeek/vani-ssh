@@ -874,15 +874,27 @@ fn ssh_build_userauth_pubkey_query(user: Str, keyblob: mut ref i64, keyblob_len:
   return ssh_write_string_heap(out, o, keyblob, keyblob_len);
 }
 
-// Same, has_sig=true -- the real, signed request.
-fn ssh_build_userauth_pubkey_signed(user: Str, keyblob: mut ref i64, keyblob_len: i64, sigblob: mut ref i64, sigblob_len: i64, out: mut ref i64) -> i64 {
+// The has_sig=true request's own content UP TO (not including) the
+// signature string -- RFC 4252 7's signed data is exactly `string
+// session_id` prepended to THIS (via ssh_build_userauth_signed_data
+// below), not to the has_sig=false query shape above: the boolean
+// byte itself differs (0x01 here vs 0x00 there) and IS part of what
+// gets signed, so a client must build its to-be-signed content from
+// this shape, never the query one, even though the two are otherwise
+// identical up through the keyblob.
+fn ssh_build_userauth_pubkey_presig(user: Str, keyblob: mut ref i64, keyblob_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 50 as u32);
   o = ssh_write_str_literal(out, o, user);
   o = ssh_write_str_literal(out, o, "ssh-connection");
   o = ssh_write_str_literal(out, o, "publickey");
   o = ssh_write_u8(out, o, 1 as u32);
   o = ssh_write_str_literal(out, o, "ssh-ed25519");
-  o = ssh_write_string_heap(out, o, keyblob, keyblob_len);
+  return ssh_write_string_heap(out, o, keyblob, keyblob_len);
+}
+
+// Same, has_sig=true -- the real, signed request.
+fn ssh_build_userauth_pubkey_signed(user: Str, keyblob: mut ref i64, keyblob_len: i64, sigblob: mut ref i64, sigblob_len: i64, out: mut ref i64) -> i64 {
+  let o: i64 = ssh_build_userauth_pubkey_presig(user, keyblob, keyblob_len, out);
   return ssh_write_string_heap(out, o, sigblob, sigblob_len);
 }
 
