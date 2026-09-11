@@ -1,0 +1,11 @@
+// Host-runnable validation for vani-ssh. Run via the native LLVM-IR
+// -> llc -> cc -> native-run technique (see README) since this
+// package's extern "C" heap-pointer symbols (buf_read_byte/
+// buf_write_byte) have no implementation here for `vanic run`/
+// `--backend=c` to link against -- a real consumer supplies them.
+
+use "../src/lib.vani";
+
+fn main() -> i64 {
+  return 0;
+}
