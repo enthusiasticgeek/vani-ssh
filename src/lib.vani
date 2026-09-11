@@ -671,3 +671,252 @@ fn ssh_parse_channel_data(payload: mut ref i64) -> SshChannelData {
   let doff: i64 = off + 4;
   return SshChannelData { chan: chan, data_off: doff, data_len: dlen };
 }
+
+// --- Packet framing (RFC 4253 6 / OpenSSH packet.c). Two DIFFERENT
+// padding-alignment targets depending on phase -- see this file's own
+// header comment. block_size=8, min_pad=4 (fixed, matching this
+// package's fixed algorithm set: neither "none" nor chacha20-
+// poly1305@openssh.com needs a larger block size). Padding bytes are
+// zero-filled (not random) -- functionally equivalent since they're
+// discarded by every real receiver (authenticated-but-unused in the
+// AEAD phase, genuinely unauthenticated in the plaintext phase), and
+// this keeps this package's own output deterministic. ---
+
+// Unencrypted phase (KEXINIT/ECDH_INIT/ECDH_REPLY/NEWKEYS): target
+// (4 + packet_length) % 8 == 0 -- the 4-byte length field counts
+// toward alignment even though nothing is actually encrypted yet.
+fn ssh_build_raw_packet(payload: mut ref i64, payload_len: i64, out: mut ref i64) -> i64 {
+  let block_size: i64 = 8;
+  let min_pad: i64 = 4;
+  let content_len: i64 = 1 + payload_len;
+  let mod_val: i64 = (4 + content_len) % block_size;
+  let pad_len: i64 = block_size - mod_val;
+  if pad_len < min_pad {
+    pad_len = pad_len + block_size;
+  }
+  let packet_length: i64 = content_len + pad_len;
+  let o: i64 = ssh_write_u32(out, 0, packet_length as u32);
+  o = ssh_write_u8(out, o, pad_len as u32);
+  o = ssh_copy(out, o, payload, 0, payload_len);
+  let pi: i64 = 0;
+  while pi < pad_len {
+    let _ = buf_write_byte(out, (o + pi) as u32, 0 as u32);
+    pi = pi + 1;
+  }
+  return 4 + packet_length;
+}
+
+// Given a complete raw packet already sitting at `buf[0..)` (caller
+// already knows its total length via ssh_read_u32(buf,0)+4, e.g. from
+// an rx accumulator that waited for enough bytes), strips the
+// padding-length byte and trailing padding, copying just the payload
+// to `out_payload`.
+fn ssh_extract_raw_payload(buf: mut ref i64, out_payload: mut ref i64) -> i64 {
+  let packet_length: i64 = ssh_read_u32(buf, 0) as i64;
+  let pad_len: i64 = buf_read_byte(buf, 4 as u32) as i64;
+  let payload_len: i64 = packet_length - 1 - pad_len;
+  let _ = ssh_copy(out_payload, 0, buf, 5, payload_len);
+  return payload_len;
+}
+
+// AEAD phase (post-NEWKEYS): target packet_length % 8 == 0 -- the
+// length field is encrypted separately by header_key and does NOT
+// count toward alignment.
+fn ssh_build_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, payload: mut ref i64, payload_len: i64, out: mut ref i64) -> i64 {
+  let block_size: i64 = 8;
+  let min_pad: i64 = 4;
+  let content_len: i64 = 1 + payload_len;
+  let mod_val: i64 = content_len % block_size;
+  let pad_len: i64 = block_size - mod_val;
+  if pad_len < min_pad {
+    pad_len = pad_len + block_size;
+  }
+  let packet_length: i64 = content_len + pad_len;
+  let o: i64 = ssh_write_u32(out, 0, packet_length as u32);
+  o = ssh_write_u8(out, o, pad_len as u32);
+  o = ssh_copy(out, o, payload, 0, payload_len);
+  let pi: i64 = 0;
+  while pi < pad_len {
+    let _ = buf_write_byte(out, (o + pi) as u32, 0 as u32);
+    pi = pi + 1;
+  }
+  let total_before_mac: i64 = 4 + packet_length;
+  let _ = ssh_chacha_length_xor(header_key32, seqnr, out, 0);
+  let _ = ssh_chacha_payload_xor(main_key32, seqnr, out, 4, packet_length);
+  let poly_key: [u8; 32] = ssh_poly1305_key(main_key32, seqnr);
+  let tag: [u8; 16] = ssh_poly1305_tag(ref poly_key, out, total_before_mac);
+  let ti: i64 = 0;
+  while ti < 16 {
+    let _ = buf_write_byte(out, (total_before_mac + ti) as u32, tag[ti] as u32);
+    ti = ti + 1;
+  }
+  return total_before_mac + 16;
+}
+
+// Non-mutating peek at the encrypted 4-byte length field -- an rx
+// accumulator needs to learn `packet_length` (to know how many more
+// bytes to wait for) before it has the full packet in hand to safely
+// run ssh_decrypt_enc_packet's own in-place decrypt.
+fn ssh_peek_enc_length(header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64) -> i64 {
+  let nonce8: [u8; 8] = ssh_seq_to_nonce8(seqnr);
+  let counter0: [u8; 8] = [0 as u8; 8];
+  let ks: [u8; 64] = chacha20_block_legacy(header_key32, ref nonce8, ref counter0);
+  let b0: u32 = buf_read_byte(buf, 0 as u32) ^ (ks[0] as u32);
+  let b1: u32 = buf_read_byte(buf, 1 as u32) ^ (ks[1] as u32);
+  let b2: u32 = buf_read_byte(buf, 2 as u32) ^ (ks[2] as u32);
+  let b3: u32 = buf_read_byte(buf, 3 as u32) ^ (ks[3] as u32);
+  return ((b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3) as i64;
+}
+
+// Given a complete encrypted packet (`total_len` = 4 + packet_length +
+// 16, already known via ssh_peek_enc_length plus waiting for enough
+// bytes) sitting at `buf[0..total_len)`, verifies the Poly1305 tag
+// (computed over the wire ciphertext -- length field AND payload,
+// still encrypted, exactly as OpenSSH's own chachapoly_crypt does),
+// then decrypts length and payload+padding in place and strips
+// padding to `out_payload`. Returns -1 on tag mismatch (out_payload
+// untouched).
+fn ssh_decrypt_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64, total_len: i64, out_payload: mut ref i64) -> i64 {
+  let mac_off: i64 = total_len - 16;
+  let poly_key: [u8; 32] = ssh_poly1305_key(main_key32, seqnr);
+  let expected_tag: [u8; 16] = ssh_poly1305_tag(ref poly_key, buf, mac_off);
+  let ok: i64 = 1;
+  let i: i64 = 0;
+  while i < 16 {
+    if buf_read_byte(buf, (mac_off + i) as u32) != (expected_tag[i] as u32) {
+      ok = 0;
+    }
+    i = i + 1;
+  }
+  if ok != 1 {
+    return 0 - 1;
+  }
+  let _ = ssh_chacha_length_xor(header_key32, seqnr, buf, 0);
+  let packet_length: i64 = ssh_read_u32(buf, 0) as i64;
+  let _ = ssh_chacha_payload_xor(main_key32, seqnr, buf, 4, packet_length);
+  let pad_len: i64 = buf_read_byte(buf, 4 as u32) as i64;
+  let payload_len: i64 = packet_length - 1 - pad_len;
+  let _ = ssh_copy(out_payload, 0, buf, 5, payload_len);
+  return payload_len;
+}
+
+// --- Client-role message builders/parsers -- needed for a live, both-
+// roles-in-one-process verification loop (mirroring vani-tls13's own
+// tls_connect/tls_accept precedent), since this package's fixed
+// algorithm set means KEXINIT/NEWKEYS/SERVICE_ACCEPT/PK_OK/etc. above
+// are ALREADY identical wire structures for both roles and don't need
+// a separate "client" version. Only the messages a client uniquely
+// originates are new here. ---
+
+// SSH2_MSG_KEXDH_INIT (30): string(Q_C).
+fn ssh_build_ecdh_init(qc32: ref [u8; 32], out: mut ref i64) -> i64 {
+  let o: i64 = ssh_write_u8(out, 0, 30 as u32);
+  o = ssh_write_u32(out, o, 32 as u32);
+  let i: i64 = 0;
+  while i < 32 {
+    let _ = buf_write_byte(out, (o + i) as u32, qc32[i] as u32);
+    i = i + 1;
+  }
+  return o + 32;
+}
+
+struct SshEcdhReply {
+  ks_off: i64, ks_len: i64,
+  qs_off: i64,
+  sigblob_off: i64, sigblob_len: i64
+}
+
+// Parses SSH2_MSG_KEX_ECDH_REPLY (31): string(K_S) + string(Q_S) +
+// string(sigblob).
+fn ssh_parse_ecdh_reply(payload: mut ref i64) -> SshEcdhReply {
+  let off: i64 = 1;
+  let kslen: i64 = ssh_read_u32(payload, off) as i64;
+  let ksoff: i64 = off + 4;
+  off = ksoff + kslen;
+  off = off + 4; // Q_S's own length prefix, always 32
+  let qsoff: i64 = off;
+  off = off + 32;
+  let sigbloblen: i64 = ssh_read_u32(payload, off) as i64;
+  let sigbloboff: i64 = off + 4;
+  return SshEcdhReply { ks_off: ksoff, ks_len: kslen, qs_off: qsoff, sigblob_off: sigbloboff, sigblob_len: sigbloblen };
+}
+
+struct SshEd25519Blob {
+  // Offset of the raw 32-byte pubkey within a host-key blob, or the
+  // raw 64-byte signature within a sigblob -- both are
+  // string("ssh-ed25519") + string(raw value), same shape.
+  value_off: i64
+}
+
+fn ssh_parse_ed25519_blob(blob: mut ref i64) -> SshEd25519Blob {
+  let alglen: i64 = ssh_read_u32(blob, 0) as i64;
+  let off: i64 = 4 + alglen;
+  return SshEd25519Blob { value_off: off + 4 };
+}
+
+// SSH2_MSG_SERVICE_REQUEST (5): string("ssh-userauth") -- this
+// package's only supported next service.
+fn ssh_build_service_request(out: mut ref i64) -> i64 {
+  let o: i64 = ssh_write_u8(out, 0, 5 as u32);
+  return ssh_write_str_literal(out, o, "ssh-userauth");
+}
+
+// SSH2_MSG_USERAUTH_REQUEST (50), publickey "query" probe (RFC 4252
+// 7): has_sig=false. Client sends this first to check the server will
+// accept this key before bothering to sign anything.
+fn ssh_build_userauth_pubkey_query(user: Str, keyblob: mut ref i64, keyblob_len: i64, out: mut ref i64) -> i64 {
+  let o: i64 = ssh_write_u8(out, 0, 50 as u32);
+  o = ssh_write_str_literal(out, o, user);
+  o = ssh_write_str_literal(out, o, "ssh-connection");
+  o = ssh_write_str_literal(out, o, "publickey");
+  o = ssh_write_u8(out, o, 0 as u32);
+  o = ssh_write_str_literal(out, o, "ssh-ed25519");
+  return ssh_write_string_heap(out, o, keyblob, keyblob_len);
+}
+
+// Same, has_sig=true -- the real, signed request.
+fn ssh_build_userauth_pubkey_signed(user: Str, keyblob: mut ref i64, keyblob_len: i64, sigblob: mut ref i64, sigblob_len: i64, out: mut ref i64) -> i64 {
+  let o: i64 = ssh_write_u8(out, 0, 50 as u32);
+  o = ssh_write_str_literal(out, o, user);
+  o = ssh_write_str_literal(out, o, "ssh-connection");
+  o = ssh_write_str_literal(out, o, "publickey");
+  o = ssh_write_u8(out, o, 1 as u32);
+  o = ssh_write_str_literal(out, o, "ssh-ed25519");
+  o = ssh_write_string_heap(out, o, keyblob, keyblob_len);
+  return ssh_write_string_heap(out, o, sigblob, sigblob_len);
+}
+
+// SSH2_MSG_CHANNEL_OPEN (90), type "session": string("session") +
+// uint32(sender_channel) + uint32(initial_window) + uint32(max_packet).
+fn ssh_build_channel_open_session(local_chan: u32, window: u32, max_packet: u32, out: mut ref i64) -> i64 {
+  let o: i64 = ssh_write_u8(out, 0, 90 as u32);
+  o = ssh_write_str_literal(out, o, "session");
+  o = ssh_write_u32(out, o, local_chan);
+  o = ssh_write_u32(out, o, window);
+  return ssh_write_u32(out, o, max_packet);
+}
+
+struct SshChannelOpenConfirmation {
+  peer_chan: u32,   // the client's own local channel id, echoed back
+  sender_chan: u32, // the server's local channel id -- use this as peer_chan in subsequent client->server messages
+  window: u32,
+  max_packet: u32
+}
+
+fn ssh_parse_channel_open_confirmation(payload: mut ref i64) -> SshChannelOpenConfirmation {
+  let peer_chan: u32 = ssh_read_u32(payload, 1);
+  let sender_chan: u32 = ssh_read_u32(payload, 5);
+  let window: u32 = ssh_read_u32(payload, 9);
+  let max_packet: u32 = ssh_read_u32(payload, 13);
+  return SshChannelOpenConfirmation { peer_chan: peer_chan, sender_chan: sender_chan, window: window, max_packet: max_packet };
+}
+
+// SSH2_MSG_CHANNEL_REQUEST (98), type "exec": uint32(recipient_channel)
+// + string("exec") + boolean(want_reply) + string(command).
+fn ssh_build_channel_request_exec(peer_chan: u32, cmd: mut ref i64, cmd_len: i64, want_reply: u32, out: mut ref i64) -> i64 {
+  let o: i64 = ssh_write_u8(out, 0, 98 as u32);
+  o = ssh_write_u32(out, o, peer_chan);
+  o = ssh_write_str_literal(out, o, "exec");
+  o = ssh_write_u8(out, o, want_reply);
+  return ssh_write_string_heap(out, o, cmd, cmd_len);
+}
