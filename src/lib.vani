@@ -35,11 +35,15 @@ use "../vendor/chacha20_poly1305/src/lib.vani";
 
 // --- Wire-format helpers (RFC 4251 section 5) ---
 
+#[bounded_stack(bytes=92)]
+#[wcet(cycles=30)]
 fn ssh_write_u8(buf: mut ref i64, off: i64, v: u32) -> i64 {
   let _ = buf_write_byte(buf, off as u32, v & (255 as u32));
   return off + 1;
 }
 
+#[bounded_stack(bytes=92)]
+#[wcet(cycles=123)]
 fn ssh_write_u32(buf: mut ref i64, off: i64, v: u32) -> i64 {
   let _ = buf_write_byte(buf, off as u32, (v >> (24 as u32)) & (255 as u32));
   let _ = buf_write_byte(buf, (off + 1) as u32, (v >> (16 as u32)) & (255 as u32));
@@ -48,6 +52,8 @@ fn ssh_write_u32(buf: mut ref i64, off: i64, v: u32) -> i64 {
   return off + 4;
 }
 
+#[bounded_stack(bytes=100)]
+#[wcet(cycles=94)]
 fn ssh_read_u32(buf: mut ref i64, off: i64) -> u32 {
   let b0: u32 = buf_read_byte(buf, off as u32);
   let b1: u32 = buf_read_byte(buf, (off + 1) as u32);
@@ -56,6 +62,7 @@ fn ssh_read_u32(buf: mut ref i64, off: i64) -> u32 {
   return (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
 }
 
+#[bounded_stack(bytes=128)]
 fn ssh_copy(dst: mut ref i64, dst_off: i64, src: mut ref i64, src_off: i64, n: i64) -> i64 {
   let i: i64 = 0;
   while i < n {
@@ -67,11 +74,13 @@ fn ssh_copy(dst: mut ref i64, dst_off: i64, src: mut ref i64, src_off: i64, n: i
 
 // Writes an SSH "string" (uint32 length + raw bytes) copying `n` bytes
 // from `src` (heap ptr) into `buf` at `off`.
+#[bounded_stack(bytes=216)]
 fn ssh_write_string_heap_off(buf: mut ref i64, off: i64, src: mut ref i64, src_off: i64, n: i64) -> i64 {
   let o: i64 = ssh_write_u32(buf, off, n as u32);
   return ssh_copy(buf, o, src, src_off, n);
 }
 
+#[bounded_stack(bytes=288)]
 fn ssh_write_string_heap(buf: mut ref i64, off: i64, src: mut ref i64, n: i64) -> i64 {
   return ssh_write_string_heap_off(buf, off, src, 0, n);
 }
@@ -89,6 +98,7 @@ fn ssh_write_string_heap(buf: mut ref i64, off: i64, src: mut ref i64, n: i64) -
 // prepends one 0x00 byte (so the value reads as non-negative). Reads
 // `n` raw bytes from `src` at `src_off`, writes the mpint-encoded
 // (length-prefixed) form to `buf` at `off`.
+#[bounded_stack(bytes=276)]
 fn ssh_write_mpint_heap(buf: mut ref i64, off: i64, src: mut ref i64, src_off: i64, n: i64) -> i64 {
   let start: i64 = 0;
   while (start < n) && (buf_read_byte(src, (src_off + start) as u32) == (0 as u32)) {
@@ -113,6 +123,7 @@ fn ssh_write_mpint_heap(buf: mut ref i64, off: i64, src: mut ref i64, src_off: i
 // --- SHA-256, streaming (unbounded length, mirrors vani-tls13's own
 // tls_hash_transcript_heap) ---
 
+#[bounded_stack(bytes=2128)]
 fn ssh_sha256_stream_update(ctx_in: Sha256Ctx, data: mut ref i64, data_off: i64, data_len: i64) -> Sha256Ctx {
   let ctx: Sha256Ctx = ctx_in;
   let offset: i64 = 0;
@@ -131,6 +142,7 @@ fn ssh_sha256_stream_update(ctx_in: Sha256Ctx, data: mut ref i64, data_off: i64,
   return ctx;
 }
 
+#[bounded_stack(bytes=1836)]
 fn ssh_sha256_stream_update_u32(ctx_in: Sha256Ctx, v: u32) -> Sha256Ctx {
   let buf4: [u8; 256] = [0 as u8; 256];
   buf4[0] = ((v >> (24 as u32)) & (255 as u32)) as u8;
@@ -142,6 +154,7 @@ fn ssh_sha256_stream_update_u32(ctx_in: Sha256Ctx, v: u32) -> Sha256Ctx {
 
 // Streams a length-prefixed "string" (uint32 len + `n` bytes from
 // `data` at `data_off`) into the hash context.
+#[bounded_stack(bytes=2520)]
 fn ssh_sha256_stream_string(ctx_in: Sha256Ctx, data: mut ref i64, data_off: i64, n: i64) -> Sha256Ctx {
   let ctx: Sha256Ctx = ssh_sha256_stream_update_u32(ctx_in, n as u32);
   return ssh_sha256_stream_update(ctx, data, data_off, n);
@@ -150,6 +163,7 @@ fn ssh_sha256_stream_string(ctx_in: Sha256Ctx, data: mut ref i64, data_off: i64,
 // mpint version: strips leading zeros / adds sign-pad byte the same
 // way ssh_write_mpint_heap does, but streams straight into a hash
 // context instead of writing to a buffer.
+#[bounded_stack(bytes=2940)]
 fn ssh_sha256_stream_mpint(ctx_in: Sha256Ctx, src: mut ref i64, src_off: i64, n: i64) -> Sha256Ctx {
   let start: i64 = 0;
   while (start < n) && (buf_read_byte(src, (src_off + start) as u32) == (0 as u32)) {
@@ -179,6 +193,7 @@ fn ssh_sha256_stream_mpint(ctx_in: Sha256Ctx, src: mut ref i64, src_off: i64, n:
 // alone). Every input is a heap pointer + explicit length since none
 // of these (especially I_C, a real client's full KEXINIT payload
 // with its own long algorithm-name lists) fit a bounded array.
+#[bounded_stack(bytes=4148)]
 fn ssh_kex_hash(
   vc: mut ref i64, vc_len: i64,
   vs: mut ref i64, vs_len: i64,
@@ -218,6 +233,7 @@ fn ssh_kex_hash(
 // consistent sign-bit distribution this package always mpint-encodes
 // it identically both places -- done inline here via ssh_sha256_
 // stream_mpint for exact parity with ssh_kex_hash above).
+#[bounded_stack(bytes=4744)]
 fn ssh_derive_key(k_shared32: mut ref i64, h32: mut ref i64, letter: u32, session_id32: mut ref i64, out: mut ref i64, need_bytes: i64) -> i64 {
   let ctx0: Sha256Ctx = sha256_init();
   let ctx1: Sha256Ctx = ssh_sha256_stream_mpint(ctx0, k_shared32, 0, 32);
@@ -269,6 +285,8 @@ fn ssh_derive_key(k_shared32: mut ref i64, h32: mut ref i64, letter: u32, sessio
 // packet sequence number; main_key's payload encryption starts at
 // block counter 1 (block 0 is reserved for the Poly1305 key). ---
 
+#[bounded_stack(bytes=52)]
+#[wcet(cycles=113)]
 fn ssh_seq_to_nonce8(seqnr: u32) -> [u8; 8] {
   let out: [u8; 8] = [0 as u8; 8];
   out[0] = 0 as u8; out[1] = 0 as u8; out[2] = 0 as u8; out[3] = 0 as u8;
@@ -279,6 +297,7 @@ fn ssh_seq_to_nonce8(seqnr: u32) -> [u8; 8] {
   return out;
 }
 
+#[bounded_stack(bytes=788)]
 fn ssh_poly1305_key(main_key32: ref [u8; 32], seqnr: u32) -> [u8; 32] {
   let nonce8: [u8; 8] = ssh_seq_to_nonce8(seqnr);
   let counter0: [u8; 8] = [0 as u8; 8];
@@ -295,6 +314,7 @@ fn ssh_poly1305_key(main_key32: ref [u8; 32], seqnr: u32) -> [u8; 32] {
 // En/decrypts exactly 4 bytes at `data[off..off+4)` in place (heap
 // pointer) using header_key -- XOR stream cipher, so encrypt and
 // decrypt are the same operation. Used for the packet-length field.
+#[bounded_stack(bytes=752)]
 fn ssh_chacha_length_xor(header_key32: ref [u8; 32], seqnr: u32, data: mut ref i64, off: i64) -> i64 {
   let nonce8: [u8; 8] = ssh_seq_to_nonce8(seqnr);
   let counter0: [u8; 8] = [0 as u8; 8];
@@ -312,6 +332,7 @@ fn ssh_chacha_length_xor(header_key32: ref [u8; 32], seqnr: u32, data: mut ref i
 // main_key, block counter starting at 1 (RFC-less OpenSSH convention:
 // block 0 is reserved for the Poly1305 one-time key above). XOR
 // stream cipher, so this is used for both directions.
+#[bounded_stack(bytes=876)]
 fn ssh_chacha_payload_xor(main_key32: ref [u8; 32], seqnr: u32, data: mut ref i64, off: i64, span_len: i64) -> i64 {
   let nonce8: [u8; 8] = ssh_seq_to_nonce8(seqnr);
   let counter: [u8; 8] = [1 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8];
@@ -344,6 +365,7 @@ fn ssh_chacha_payload_xor(main_key32: ref [u8; 32], seqnr: u32, data: mut ref i6
 // poly1305_init/update/finalize (256-byte chunk API) -- the MAC
 // algorithm itself doesn't depend on which ChaCha20 construction
 // generated the one-time key, only ssh_poly1305_key above does.
+#[bounded_stack(bytes=1560)]
 fn ssh_poly1305_tag(poly_key32: ref [u8; 32], data: mut ref i64, span_len: i64) -> [u8; 16] {
   let ctx0: Poly1305Ctx = poly1305_init(poly_key32);
   let ctx: Poly1305Ctx = ctx0;
@@ -370,6 +392,7 @@ fn ssh_poly1305_tag(poly_key32: ref [u8; 32], data: mut ref i64, span_len: i64) 
 // caller gets a complete message payload ready for packet framing,
 // not a bare structure needing an external type-byte prefix.
 
+#[bounded_stack(bytes=188)]
 fn ssh_write_str_literal(buf: mut ref i64, off: i64, s: Str) -> i64 {
   let n: i64 = str_len_bytes(s);
   let o: i64 = ssh_write_u32(buf, off, n as u32);
@@ -381,6 +404,7 @@ fn ssh_write_str_literal(buf: mut ref i64, off: i64, s: Str) -> i64 {
   return o + n;
 }
 
+#[bounded_stack(bytes=120)]
 fn ssh_write_bytes_literal_as_string(buf: mut ref i64, off: i64, s: Str) -> i64 {
   // Writes `s`'s raw bytes with NO length prefix -- used for the
   // fixed comma-joined algorithm-name-list bodies below, where the
@@ -395,6 +419,7 @@ fn ssh_write_bytes_literal_as_string(buf: mut ref i64, off: i64, s: Str) -> i64 
   return off + n;
 }
 
+#[bounded_stack(bytes=200)]
 fn ssh_write_namelist_literal(buf: mut ref i64, off: i64, s: Str) -> i64 {
   let n: i64 = str_len_bytes(s);
   let o: i64 = ssh_write_u32(buf, off, n as u32);
@@ -405,6 +430,7 @@ fn ssh_write_namelist_literal(buf: mut ref i64, off: i64, s: Str) -> i64 {
 // random heap buffer (board-specific RNG access, not this package's
 // concern). Fixed algorithm proposal, one choice per slot -- see this
 // file's own header comment.
+#[bounded_stack(bytes=368)]
 fn ssh_build_kexinit(out: mut ref i64, cookie16: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 20 as u32);
   o = ssh_copy(out, o, cookie16, 0, 16);
@@ -426,6 +452,7 @@ fn ssh_build_kexinit(out: mut ref i64, cookie16: mut ref i64) -> i64 {
 // Host-key blob (RFC 4253 6.6): string("ssh-ed25519") + string(pubkey).
 // This is K_S both in the exchange hash (wrapped in one more outer
 // string there, see ssh_kex_hash above) and in the ECDH_REPLY message.
+#[bounded_stack(bytes=288)]
 fn ssh_build_ed25519_hostkey_blob(pubkey32: ref [u8; 32], out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_namelist_literal(out, 0, "ssh-ed25519");
   o = ssh_write_u32(out, o, 32 as u32);
@@ -439,6 +466,7 @@ fn ssh_build_ed25519_hostkey_blob(pubkey32: ref [u8; 32], out: mut ref i64) -> i
 
 // Signature blob (RFC 4253 6.6): string("ssh-ed25519") + string(raw
 // 64-byte signature).
+#[bounded_stack(bytes=288)]
 fn ssh_build_ed25519_sigblob(sig64: ref [u8; 64], out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_namelist_literal(out, 0, "ssh-ed25519");
   o = ssh_write_u32(out, o, 64 as u32);
@@ -455,6 +483,7 @@ fn ssh_build_ed25519_sigblob(sig64: ref [u8; 64], out: mut ref i64) -> i64 {
 // `hostkey_blob`/`sigblob` are heap pointers to already-built
 // sub-structures (ssh_build_ed25519_hostkey_blob/_sigblob's own
 // output), copied in with their own outer length-prefix wrap here.
+#[bounded_stack(bytes=424)]
 fn ssh_build_ecdh_reply(hostkey_blob: mut ref i64, hostkey_blob_len: i64, q_s32: ref [u8; 32], sigblob: mut ref i64, sigblob_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 31 as u32);
   o = ssh_write_string_heap(out, o, hostkey_blob, hostkey_blob_len);
@@ -469,12 +498,15 @@ fn ssh_build_ecdh_reply(hostkey_blob: mut ref i64, hostkey_blob_len: i64, q_s32:
 }
 
 // SSH2_MSG_NEWKEYS (21) -- fixed 1-byte message, no payload.
+#[bounded_stack(bytes=140)]
+#[wcet(cycles=44)]
 fn ssh_build_newkeys(out: mut ref i64) -> i64 {
   return ssh_write_u8(out, 0, 21 as u32);
 }
 
 // SSH2_MSG_SERVICE_ACCEPT (6): string(service_name), copied straight
 // back from the client's own SERVICE_REQUEST.
+#[bounded_stack(bytes=360)]
 fn ssh_build_service_accept(svc_name: mut ref i64, svc_name_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 6 as u32);
   return ssh_write_string_heap(out, o, svc_name, svc_name_len);
@@ -483,6 +515,7 @@ fn ssh_build_service_accept(svc_name: mut ref i64, svc_name_len: i64, out: mut r
 // SSH2_MSG_USERAUTH_PK_OK (60): string(pubkey_algorithm) +
 // string(pubkey_blob) -- tells the client this key is acceptable, it
 // will retry the same request WITH a signature attached.
+#[bounded_stack(bytes=384)]
 fn ssh_build_userauth_pk_ok(alg: mut ref i64, alg_len: i64, keyblob: mut ref i64, keyblob_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 60 as u32);
   o = ssh_write_string_heap(out, o, alg, alg_len);
@@ -492,6 +525,7 @@ fn ssh_build_userauth_pk_ok(alg: mut ref i64, alg_len: i64, keyblob: mut ref i64
 // SSH2_MSG_USERAUTH_FAILURE (51): name-list(methods that can
 // continue) + boolean(partial success). Fixed to advertise only
 // "publickey" (our only supported method) and partial_success=false.
+#[bounded_stack(bytes=264)]
 fn ssh_build_userauth_failure(out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 51 as u32);
   o = ssh_write_namelist_literal(out, o, "publickey");
@@ -499,6 +533,8 @@ fn ssh_build_userauth_failure(out: mut ref i64) -> i64 {
 }
 
 // SSH2_MSG_USERAUTH_SUCCESS (52) -- fixed 1-byte message.
+#[bounded_stack(bytes=140)]
+#[wcet(cycles=44)]
 fn ssh_build_userauth_success(out: mut ref i64) -> i64 {
   return ssh_write_u8(out, 0, 52 as u32);
 }
@@ -507,6 +543,8 @@ fn ssh_build_userauth_success(out: mut ref i64) -> i64 {
 // client's own sender id, echoed back) + sender_channel (our local id
 // -- this package's own board-side caller picks it) + initial_window
 // + max_packet_size.
+#[bounded_stack(bytes=188)]
+#[wcet(cycles=576)]
 fn ssh_build_channel_open_confirmation(peer_chan: u32, local_chan: u32, window: u32, max_packet: u32, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 91 as u32);
   o = ssh_write_u32(out, o, peer_chan);
@@ -517,6 +555,7 @@ fn ssh_build_channel_open_confirmation(peer_chan: u32, local_chan: u32, window: 
 
 // SSH2_MSG_CHANNEL_OPEN_FAILURE (92): recipient_channel + reason_code
 // + description (string) + language (empty string).
+#[bounded_stack(bytes=288)]
 fn ssh_build_channel_open_failure(peer_chan: u32, reason_code: u32, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 92 as u32);
   o = ssh_write_u32(out, o, peer_chan);
@@ -526,6 +565,7 @@ fn ssh_build_channel_open_failure(peer_chan: u32, reason_code: u32, out: mut ref
 }
 
 // SSH2_MSG_CHANNEL_DATA (94): recipient_channel + string(data).
+#[bounded_stack(bytes=308)]
 fn ssh_build_channel_data(peer_chan: u32, data: mut ref i64, data_off: i64, data_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 94 as u32);
   o = ssh_write_u32(out, o, peer_chan);
@@ -535,6 +575,8 @@ fn ssh_build_channel_data(peer_chan: u32, data: mut ref i64, data_off: i64, data
 // SSH2_MSG_CHANNEL_EOF (96) / SSH2_MSG_CHANNEL_CLOSE (97) /
 // SSH2_MSG_CHANNEL_SUCCESS (99) / SSH2_MSG_CHANNEL_FAILURE (100):
 // all just recipient_channel, differing only in message type.
+#[bounded_stack(bytes=156)]
+#[wcet(cycles=176)]
 fn ssh_build_channel_simple(msg_type: u32, peer_chan: u32, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, msg_type);
   return ssh_write_u32(out, o, peer_chan);
@@ -542,6 +584,8 @@ fn ssh_build_channel_simple(msg_type: u32, peer_chan: u32, out: mut ref i64) -> 
 
 // SSH2_MSG_CHANNEL_WINDOW_ADJUST (93): recipient_channel +
 // bytes_to_add.
+#[bounded_stack(bytes=164)]
+#[wcet(cycles=310)]
 fn ssh_build_channel_window_adjust(peer_chan: u32, bytes_to_add: u32, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 93 as u32);
   o = ssh_write_u32(out, o, peer_chan);
@@ -566,6 +610,7 @@ struct SshUserauthPubkeyRequest {
 // + string(method) + [publickey-specific fields]. Returns an all-zero
 // (ok=0) result for any other method -- caller should respond with
 // SSH2_MSG_USERAUTH_FAILURE in that case.
+#[bounded_stack(bytes=689)]
 fn ssh_parse_userauth_pubkey_request(payload: mut ref i64, _payload_len: i64) -> SshUserauthPubkeyRequest {
   let bad: SshUserauthPubkeyRequest = SshUserauthPubkeyRequest { ok: 0, has_sig: 0, alg_off: 0, alg_len: 0, keyblob_off: 0, keyblob_len: 0, sig_off: 0, sig_len: 0, signed_data_end_off: 0 };
   let off: i64 = 1; // skip msg type byte
@@ -606,6 +651,7 @@ fn ssh_parse_userauth_pubkey_request(payload: mut ref i64, _payload_len: i64) ->
 // Builds the "signed data" a publickey userauth signature covers
 // (RFC 4252 7): string(session_id) || payload[0 .. signed_data_end_off).
 // Returns the total length written to `out`.
+#[bounded_stack(bytes=368)]
 fn ssh_build_userauth_signed_data(session_id32: mut ref i64, payload: mut ref i64, signed_data_end_off: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_string_heap(out, 0, session_id32, 32);
   return ssh_copy(out, o, payload, 0, signed_data_end_off);
@@ -621,6 +667,8 @@ struct SshChannelOpen {
 // Parses SSH2_MSG_CHANNEL_OPEN (90): string(channel_type) +
 // uint32(sender_channel) + uint32(initial_window_size) +
 // uint32(maximum_packet_size).
+#[bounded_stack(bytes=232)]
+#[wcet(cycles=460)]
 fn ssh_parse_channel_open(payload: mut ref i64) -> SshChannelOpen {
   let off: i64 = 1;
   let tlen: i64 = ssh_read_u32(payload, off) as i64;
@@ -645,6 +693,8 @@ struct SshChannelRequest {
 // not parsed here -- the board-side caller reads it directly at the
 // returned offset if it cares, e.g. "exec"'s own trailing command
 // string].
+#[bounded_stack(bytes=220)]
+#[wcet(cycles=255)]
 fn ssh_parse_channel_request(payload: mut ref i64) -> SshChannelRequest {
   let off: i64 = 1;
   let chan: u32 = ssh_read_u32(payload, off);
@@ -663,6 +713,8 @@ struct SshChannelData {
 
 // Parses SSH2_MSG_CHANNEL_DATA (94): uint32(recipient_channel) +
 // string(data).
+#[bounded_stack(bytes=208)]
+#[wcet(cycles=234)]
 fn ssh_parse_channel_data(payload: mut ref i64) -> SshChannelData {
   let off: i64 = 1;
   let chan: u32 = ssh_read_u32(payload, off);
@@ -685,6 +737,7 @@ fn ssh_parse_channel_data(payload: mut ref i64) -> SshChannelData {
 // Unencrypted phase (KEXINIT/ECDH_INIT/ECDH_REPLY/NEWKEYS): target
 // (4 + packet_length) % 8 == 0 -- the 4-byte length field counts
 // toward alignment even though nothing is actually encrypted yet.
+#[bounded_stack(bytes=288)]
 fn ssh_build_raw_packet(payload: mut ref i64, payload_len: i64, out: mut ref i64) -> i64 {
   let block_size: i64 = 8;
   let min_pad: i64 = 4;
@@ -711,6 +764,7 @@ fn ssh_build_raw_packet(payload: mut ref i64, payload_len: i64, out: mut ref i64
 // an rx accumulator that waited for enough bytes), strips the
 // padding-length byte and trailing padding, copying just the payload
 // to `out_payload`.
+#[bounded_stack(bytes=208)]
 fn ssh_extract_raw_payload(buf: mut ref i64, out_payload: mut ref i64) -> i64 {
   let packet_length: i64 = ssh_read_u32(buf, 0) as i64;
   let pad_len: i64 = buf_read_byte(buf, 4 as u32) as i64;
@@ -722,6 +776,7 @@ fn ssh_extract_raw_payload(buf: mut ref i64, out_payload: mut ref i64) -> i64 {
 // AEAD phase (post-NEWKEYS): target packet_length % 8 == 0 -- the
 // length field is encrypted separately by header_key and does NOT
 // count toward alignment.
+#[bounded_stack(bytes=1812)]
 fn ssh_build_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, payload: mut ref i64, payload_len: i64, out: mut ref i64) -> i64 {
   let block_size: i64 = 8;
   let min_pad: i64 = 4;
@@ -757,6 +812,7 @@ fn ssh_build_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], se
 // accumulator needs to learn `packet_length` (to know how many more
 // bytes to wait for) before it has the full packet in hand to safely
 // run ssh_decrypt_enc_packet's own in-place decrypt.
+#[bounded_stack(bytes=740)]
 fn ssh_peek_enc_length(header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64) -> i64 {
   let nonce8: [u8; 8] = ssh_seq_to_nonce8(seqnr);
   let counter0: [u8; 8] = [0 as u8; 8];
@@ -776,6 +832,7 @@ fn ssh_peek_enc_length(header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64)
 // then decrypts length and payload+padding in place and strips
 // padding to `out_payload`. Returns -1 on tag mismatch (out_payload
 // untouched).
+#[bounded_stack(bytes=1764)]
 fn ssh_decrypt_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64, total_len: i64, out_payload: mut ref i64) -> i64 {
   let mac_off: i64 = total_len - 16;
   let poly_key: [u8; 32] = ssh_poly1305_key(main_key32, seqnr);
@@ -809,6 +866,7 @@ fn ssh_decrypt_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], 
 // originates are new here. ---
 
 // SSH2_MSG_KEXDH_INIT (30): string(Q_C).
+#[bounded_stack(bytes=180)]
 fn ssh_build_ecdh_init(qc32: ref [u8; 32], out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 30 as u32);
   o = ssh_write_u32(out, o, 32 as u32);
@@ -828,6 +886,8 @@ struct SshEcdhReply {
 
 // Parses SSH2_MSG_KEX_ECDH_REPLY (31): string(K_S) + string(Q_S) +
 // string(sigblob).
+#[bounded_stack(bytes=252)]
+#[wcet(cycles=267)]
 fn ssh_parse_ecdh_reply(payload: mut ref i64) -> SshEcdhReply {
   let off: i64 = 1;
   let kslen: i64 = ssh_read_u32(payload, off) as i64;
@@ -848,6 +908,8 @@ struct SshEd25519Blob {
   value_off: i64
 }
 
+#[bounded_stack(bytes=188)]
+#[wcet(cycles=126)]
 fn ssh_parse_ed25519_blob(blob: mut ref i64) -> SshEd25519Blob {
   let alglen: i64 = ssh_read_u32(blob, 0) as i64;
   let off: i64 = 4 + alglen;
@@ -856,6 +918,7 @@ fn ssh_parse_ed25519_blob(blob: mut ref i64) -> SshEd25519Blob {
 
 // SSH2_MSG_SERVICE_REQUEST (5): string("ssh-userauth") -- this
 // package's only supported next service.
+#[bounded_stack(bytes=244)]
 fn ssh_build_service_request(out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 5 as u32);
   return ssh_write_str_literal(out, o, "ssh-userauth");
@@ -864,6 +927,7 @@ fn ssh_build_service_request(out: mut ref i64) -> i64 {
 // SSH2_MSG_USERAUTH_REQUEST (50), publickey "query" probe (RFC 4252
 // 7): has_sig=false. Client sends this first to check the server will
 // accept this key before bothering to sign anything.
+#[bounded_stack(bytes=408)]
 fn ssh_build_userauth_pubkey_query(user: Str, keyblob: mut ref i64, keyblob_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 50 as u32);
   o = ssh_write_str_literal(out, o, user);
@@ -882,6 +946,7 @@ fn ssh_build_userauth_pubkey_query(user: Str, keyblob: mut ref i64, keyblob_len:
 // gets signed, so a client must build its to-be-signed content from
 // this shape, never the query one, even though the two are otherwise
 // identical up through the keyblob.
+#[bounded_stack(bytes=408)]
 fn ssh_build_userauth_pubkey_presig(user: Str, keyblob: mut ref i64, keyblob_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 50 as u32);
   o = ssh_write_str_literal(out, o, user);
@@ -893,6 +958,7 @@ fn ssh_build_userauth_pubkey_presig(user: Str, keyblob: mut ref i64, keyblob_len
 }
 
 // Same, has_sig=true -- the real, signed request.
+#[bounded_stack(bytes=504)]
 fn ssh_build_userauth_pubkey_signed(user: Str, keyblob: mut ref i64, keyblob_len: i64, sigblob: mut ref i64, sigblob_len: i64, out: mut ref i64) -> i64 {
   let o: i64 = ssh_build_userauth_pubkey_presig(user, keyblob, keyblob_len, out);
   return ssh_write_string_heap(out, o, sigblob, sigblob_len);
@@ -900,6 +966,7 @@ fn ssh_build_userauth_pubkey_signed(user: Str, keyblob: mut ref i64, keyblob_len
 
 // SSH2_MSG_CHANNEL_OPEN (90), type "session": string("session") +
 // uint32(sender_channel) + uint32(initial_window) + uint32(max_packet).
+#[bounded_stack(bytes=280)]
 fn ssh_build_channel_open_session(local_chan: u32, window: u32, max_packet: u32, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 90 as u32);
   o = ssh_write_str_literal(out, o, "session");
@@ -915,6 +982,8 @@ struct SshChannelOpenConfirmation {
   max_packet: u32
 }
 
+#[bounded_stack(bytes=188)]
+#[wcet(cycles=422)]
 fn ssh_parse_channel_open_confirmation(payload: mut ref i64) -> SshChannelOpenConfirmation {
   let peer_chan: u32 = ssh_read_u32(payload, 1);
   let sender_chan: u32 = ssh_read_u32(payload, 5);
@@ -925,6 +994,7 @@ fn ssh_parse_channel_open_confirmation(payload: mut ref i64) -> SshChannelOpenCo
 
 // SSH2_MSG_CHANNEL_REQUEST (98), type "exec": uint32(recipient_channel)
 // + string("exec") + boolean(want_reply) + string(command).
+#[bounded_stack(bytes=392)]
 fn ssh_build_channel_request_exec(peer_chan: u32, cmd: mut ref i64, cmd_len: i64, want_reply: u32, out: mut ref i64) -> i64 {
   let o: i64 = ssh_write_u8(out, 0, 98 as u32);
   o = ssh_write_u32(out, o, peer_chan);
