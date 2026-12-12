@@ -67,8 +67,52 @@ fn ssh_chacha_payload_xor(main_key32: ref [u8; 32], seqnr: u32, data: mut ref i6
 fn ssh_poly1305_tag(poly_key32: ref [u8; 32], data: mut ref i64, span_len: i64) -> [u8; 16]
 ```
 
-**Still to come**: KEXINIT/ECDH_REPLY message builders, userauth
-(publickey) request parsing + signature verification, connection-layer
-(channel open/request/data) message handling, then wiring into
-DhruvaOS's Pi 1 kernel and real QEMU-port-forwarded OpenSSH interop
-testing.
+Message builders and parsers for the transport, userauth (publickey)
+and connection layers are in `src/core.vani` (DhruvaOS's sshd uses them
+against real OpenSSH clients).
+
+## Parsing peer data (0.2.0)
+
+Every parser of bytes that came from the peer takes the number of
+valid bytes and returns `ok: 0` (or -1) instead of reading past them;
+the lengths inside SSH messages are the peer's, and the heap-pointer
+accessors have no bounds of their own:
+
+```vani
+fn ssh_parse_userauth_pubkey_request(payload, payload_len) -> SshUserauthPubkeyRequest   // .ok
+fn ssh_parse_channel_open(payload, payload_len) -> SshChannelOpen                         // .ok
+fn ssh_parse_channel_request(payload, payload_len) -> SshChannelRequest                   // .ok
+fn ssh_parse_channel_data(payload, payload_len) -> SshChannelData                         // .ok
+fn ssh_parse_channel_open_confirmation(payload, payload_len) -> SshChannelOpenConfirmation // .ok
+fn ssh_parse_ecdh_reply(payload, payload_len) -> SshEcdhReply                             // .ok, Q_S must be 32 bytes
+fn ssh_parse_ed25519_blob(blob, blob_len, value_len) -> SshEd25519Blob                    // .ok: "ssh-ed25519", value_len bytes
+fn ssh_extract_raw_payload(buf, buf_len, out_payload, out_cap) -> i64                     // -1: bad length/padding, too big
+fn ssh_decrypt_enc_packet(mk, hk, seqnr, buf, total_len, out_payload, out_cap) -> i64     // -1: bad MAC/length/padding, too big
+fn ssh_build_userauth_signed_data(sid32, payload, end_off, out, out_cap) -> i64           // -1: does not fit
+```
+
+A field the parser accepted still has the PEER's length: copy it into a
+fixed buffer only after checking it against that buffer's size.
+`test/host_parse_test.vani` (`vanic run test/host_parse_test.vani`)
+feeds each parser a well-formed message and hostile variants of it
+(truncated, lengths past the payload, wrong blob algorithm or value
+length, bad padding, output too small).
+
+## Layout
+
+- `src/core.vani` -- everything, WITHOUT `extern "C"` declarations of
+  `buf_read_byte`/`buf_write_byte`: the consumer supplies or declares
+  them (DhruvaOS vendors this file unchanged).
+- `src/lib.vani` -- `core.vani` plus those two declarations, using the
+  vendored packages' `lib.vani`; the package entry.
+
+## Changelog
+
+- **0.2.0 (2026-12-12)** -- peer-data parsers bounds-checked (API change:
+  length/capacity parameters, `ok` fields); `ssh_parse_ed25519_blob`
+  checks the algorithm name and value length; packet unwrapping enforces
+  RFC 4253 padding and the output capacity; the userauth request exposes
+  the user name (`user_off`/`user_len`) so a server can check the key
+  against that user's authorized keys; `core.vani` no longer declares the
+  buffer helpers.
+- **0.1.0** -- initial release.

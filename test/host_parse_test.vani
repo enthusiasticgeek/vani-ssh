@@ -1,0 +1,157 @@
+// Host test for vani-ssh's peer-data parsers (2026-12-12): every parser
+// gets a well-formed message and hostile variants of it -- truncated,
+// lengths that point past the payload, a wrong blob algorithm or value
+// length, bad padding, an output buffer too small. A parser that reads
+// or copies past the bytes it was given would overrun a heap buffer in a
+// real server; here each must return ok=0 / -1 instead.
+//   vanic run test/host_parse_test.vani
+// src/lib.vani declares the buffer helpers extern "C" (a real consumer
+// supplies them); this test supplies them itself, so it uses the same
+// files lib.vani does, without the extern declarations.
+use "../vendor/crypto_hash/src/core.vani";
+use "../vendor/curve25519/src/core.vani";
+use "../vendor/chacha20_poly1305/src/core.vani";
+use "../src/core.vani";
+
+fn buf_read_byte(buf: mut ref i64, offset: u32) -> u32 { return mmio_read_u8(ref_addr(buf) + (offset as i64)) as u32; }
+fn buf_write_byte(buf: mut ref i64, offset: u32, value: u32) -> u32 { let _ = mmio_write_u8(ref_addr(buf) + (offset as i64), value as u8); return 0 as u32; }
+
+static P: [u8; 1024];
+static Q: [u8; 1024];
+static R: [u8; 1024];
+
+static FAILS: [u8; 8];
+fn check(cond: bool, label: Str) -> i64 {
+  if cond { print "  ok   ", label; } else { print "  FAIL ", label; let _ = mmio_write_u32(FAILS, mmio_read_u32(FAILS) + (1 as u32)); }
+  return 0;
+}
+
+// string("ssh-ed25519") + string(n bytes of `fill`)
+fn put_ed25519_blob(b: mut ref i64, off: i64, n: i64, fill: u32) -> i64 {
+  let o: i64 = ssh_write_str_literal(b, off, "ssh-ed25519");
+  o = ssh_write_u32(b, o, n as u32);
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(b, (o + i) as u32, fill); i = i + 1; }
+  return o + n;
+}
+
+// USERAUTH_REQUEST publickey; has_sig adds a signature blob. Returns length.
+fn put_userauth(b: mut ref i64, has_sig: bool) -> i64 {
+  let o: i64 = ssh_write_u8(b, 0, 50 as u32);
+  o = ssh_write_str_literal(b, o, "root");
+  o = ssh_write_str_literal(b, o, "ssh-connection");
+  o = ssh_write_str_literal(b, o, "publickey");
+  o = ssh_write_u8(b, o, if has_sig { 1 as u32 } else { 0 as u32 });
+  o = ssh_write_str_literal(b, o, "ssh-ed25519");
+  o = ssh_write_u32(b, o, 51 as u32);
+  o = put_ed25519_blob(b, o, 32, 0x11 as u32);
+  if has_sig {
+    o = ssh_write_u32(b, o, 83 as u32);
+    o = put_ed25519_blob(b, o, 64, 0x22 as u32);
+  }
+  return o;
+}
+
+fn main() -> i64 {
+  let p: mut ref i64 = addr_ref(P);
+  let q: mut ref i64 = addr_ref(Q);
+  let r: mut ref i64 = addr_ref(R);
+
+  print "userauth publickey request:";
+  let n: i64 = put_userauth(p, false);
+  let u: SshUserauthPubkeyRequest = ssh_parse_userauth_pubkey_request(p, n);
+  let _ = check((u.ok == 1) && (u.has_sig == 0) && (u.user_off == 5) && (u.user_len == 4) && (u.alg_len == 11) && (u.keyblob_len == 51) && (u.signed_data_end_off == n), "query parses (user root, ssh-ed25519, 51-byte key blob)");
+  let _ = check(ssh_parse_userauth_pubkey_request(p, n - 1).ok == 0, "query one byte short -> rejected");
+  let _ = ssh_write_u32(p, 1, 0x7FFFFFF0 as u32);
+  let _ = check(ssh_parse_userauth_pubkey_request(p, n).ok == 0, "user name length past the payload -> rejected");
+  n = put_userauth(p, true);
+  u = ssh_parse_userauth_pubkey_request(p, n);
+  let _ = check((u.ok == 1) && (u.has_sig == 1) && (u.sig_len == 83) && ((u.sig_off + u.sig_len) == n), "signed request parses (83-byte signature blob)");
+  let _ = check(ssh_parse_userauth_pubkey_request(p, n - 1).ok == 0, "signature blob one byte short -> rejected");
+  let _ = ssh_write_u32(p, u.keyblob_off - 4, 4000 as u32);
+  let _ = check(ssh_parse_userauth_pubkey_request(p, n).ok == 0, "key blob length past the payload -> rejected");
+
+  print "ssh-ed25519 blobs:";
+  let bl: i64 = put_ed25519_blob(q, 0, 32, 0x33 as u32);
+  let e: SshEd25519Blob = ssh_parse_ed25519_blob(q, bl, 32);
+  let _ = check((e.ok == 1) && (e.value_off == 19), "key blob parses, key at offset 19");
+  let _ = check(ssh_parse_ed25519_blob(q, bl - 1, 32).ok == 0, "key blob one byte short -> rejected");
+  let _ = check(ssh_parse_ed25519_blob(q, bl, 64).ok == 0, "32-byte value where 64 expected -> rejected");
+  let _ = buf_write_byte(q, 6 as u32, 120 as u32);
+  let _ = check(ssh_parse_ed25519_blob(q, bl, 32).ok == 0, "algorithm not ssh-ed25519 -> rejected");
+
+  print "channel messages:";
+  let o: i64 = ssh_write_u8(p, 0, 94 as u32);
+  o = ssh_write_u32(p, o, 7 as u32);
+  o = ssh_write_str_literal(p, o, "hello");
+  let d: SshChannelData = ssh_parse_channel_data(p, o);
+  let _ = check((d.ok == 1) && (d.chan == (7 as u32)) && (d.data_off == 9) && (d.data_len == 5), "CHANNEL_DATA parses");
+  let _ = check(ssh_parse_channel_data(p, o - 1).ok == 0, "CHANNEL_DATA data past the payload -> rejected");
+  o = ssh_write_u8(p, 0, 90 as u32);
+  o = ssh_write_str_literal(p, o, "session");
+  o = ssh_write_u32(p, o, 3 as u32);
+  o = ssh_write_u32(p, o, 32768 as u32);
+  o = ssh_write_u32(p, o, 16384 as u32);
+  let co: SshChannelOpen = ssh_parse_channel_open(p, o);
+  let _ = check((co.ok == 1) && (co.type_len == 7) && (co.peer_chan == (3 as u32)) && (co.max_packet == (16384 as u32)), "CHANNEL_OPEN parses");
+  let _ = check(ssh_parse_channel_open(p, o - 1).ok == 0, "CHANNEL_OPEN truncated -> rejected");
+  o = ssh_write_u8(p, 0, 98 as u32);
+  o = ssh_write_u32(p, o, 0 as u32);
+  o = ssh_write_str_literal(p, o, "exec");
+  o = ssh_write_u8(p, o, 1 as u32);
+  let cr: SshChannelRequest = ssh_parse_channel_request(p, o);
+  let _ = check((cr.ok == 1) && (cr.type_len == 4) && (cr.want_reply == 1), "CHANNEL_REQUEST parses");
+  let _ = check(ssh_parse_channel_request(p, o - 1).ok == 0, "CHANNEL_REQUEST without want_reply byte -> rejected");
+  let _ = check(ssh_parse_channel_open_confirmation(p, 17).ok == 1, "CHANNEL_OPEN_CONFIRMATION with 4 fields parses");
+  let _ = check(ssh_parse_channel_open_confirmation(p, 16).ok == 0, "CHANNEL_OPEN_CONFIRMATION truncated -> rejected");
+
+  print "KEX_ECDH_REPLY:";
+  o = ssh_write_u8(p, 0, 31 as u32);
+  o = ssh_write_u32(p, o, 51 as u32);
+  o = put_ed25519_blob(p, o, 32, 0x44 as u32);
+  o = ssh_write_u32(p, o, 32 as u32);
+  let i: i64 = 0;
+  while i < 32 { let _ = buf_write_byte(p, (o + i) as u32, 0x55 as u32); i = i + 1; }
+  o = o + 32;
+  o = ssh_write_u32(p, o, 83 as u32);
+  o = put_ed25519_blob(p, o, 64, 0x66 as u32);
+  let ec: SshEcdhReply = ssh_parse_ecdh_reply(p, o);
+  let _ = check((ec.ok == 1) && (ec.ks_len == 51) && (ec.qs_off == 60) && (ec.sigblob_len == 83), "reply parses");
+  let _ = check(ssh_parse_ecdh_reply(p, o - 1).ok == 0, "signature blob past the payload -> rejected");
+  let _ = ssh_write_u32(p, 56, 31 as u32);
+  let _ = check(ssh_parse_ecdh_reply(p, o).ok == 0, "Q_S not 32 bytes -> rejected");
+
+  print "packet framing:";
+  i = 0;
+  while i < 10 { let _ = buf_write_byte(r, i as u32, (100 + i) as u32); i = i + 1; }
+  let tot: i64 = ssh_build_raw_packet(r, 10, p);
+  let pl: i64 = ssh_extract_raw_payload(p, tot, q, 64);
+  let _ = check((pl == 10) && (buf_read_byte(q, 9 as u32) == (109 as u32)), "raw packet unwraps to its 10-byte payload");
+  let _ = check(ssh_extract_raw_payload(p, tot, q, 9) == (0 - 1), "payload larger than the output buffer -> -1");
+  let _ = check(ssh_extract_raw_payload(p, tot - 1, q, 64) == (0 - 1), "packet longer than the bytes held -> -1");
+  let _ = buf_write_byte(p, 4 as u32, 3 as u32);
+  let _ = check(ssh_extract_raw_payload(p, tot, q, 64) == (0 - 1), "padding under 4 bytes -> -1");
+  let _ = buf_write_byte(p, 4 as u32, 250 as u32);
+  let _ = check(ssh_extract_raw_payload(p, tot, q, 64) == (0 - 1), "padding longer than the packet -> -1");
+
+  let mk: [u8; 32] = [0x01 as u8; 32];
+  let hk: [u8; 32] = [0x02 as u8; 32];
+  let et: i64 = ssh_build_enc_packet(ref mk, ref hk, 9 as u32, r, 10, p);
+  let _ = ssh_copy(addr_ref(Q), 0, p, 0, et);
+  let dl: i64 = ssh_decrypt_enc_packet(ref mk, ref hk, 9 as u32, q, et, r, 64);
+  let _ = check((dl == 10) && (buf_read_byte(r, 0 as u32) == (100 as u32)), "chacha20-poly1305 packet decrypts to its payload");
+  let _ = ssh_copy(addr_ref(Q), 0, p, 0, et);
+  let _ = check(ssh_decrypt_enc_packet(ref mk, ref hk, 9 as u32, q, et, r, 9) == (0 - 1), "decrypted payload larger than the output buffer -> -1");
+  let _ = ssh_copy(addr_ref(Q), 0, p, 0, et);
+  let _ = check(ssh_decrypt_enc_packet(ref mk, ref hk, 10 as u32, q, et, r, 64) == (0 - 1), "wrong sequence number (MAC) -> -1");
+  let _ = check(ssh_decrypt_enc_packet(ref mk, ref hk, 9 as u32, q, 20, r, 64) == (0 - 1), "shorter than the smallest packet -> -1");
+
+  print "signed data builder:";
+  let sid: mut ref i64 = addr_ref(R);
+  let _ = check(ssh_build_userauth_signed_data(sid, p, 100, q, 136) == 136, "fits exactly (36 + 100)");
+  let _ = check(ssh_build_userauth_signed_data(sid, p, 101, q, 136) == (0 - 1), "one byte too many -> -1");
+
+  let fails: i64 = mmio_read_u32(FAILS) as i64;
+  if fails == 0 { print "ssh parsers: all checks PASS"; } else { print "ssh parsers: FAILURES", fails; }
+  return fails;
+}
